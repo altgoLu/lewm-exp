@@ -23,6 +23,7 @@ matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 
 ROOT = Path(__file__).resolve().parent
+EVAL_BATCH_SIZE = 50
 CURVES = [f"{metric}_{step}" for metric in ("l2", "cosine") for step in range(1, 6)]
 WINDOWS = [f"{metric}_win_{stat}" for metric in ("l2", "cosine") for stat in ("mean", "max")]
 FILES = ("per_episode.csv", "summary.json", "openloop_group_curves.png", "openloop_group_boxplots.png")
@@ -141,8 +142,7 @@ def score_pair(model, info, expert, selected):
     return torch.cat(costs, dim=0).cpu().tolist()
 
 
-def evaluate(cfg, dataset, model, expert_data, selected, process, transform):
-    solver = hydra.utils.instantiate(cfg.solver, model=model)
+def evaluate(cfg, dataset, model, expert_data, selected, process, transform, solver):
     original_solve = solver.solve
     scores = []
 
@@ -152,9 +152,10 @@ def evaluate(cfg, dataset, model, expert_data, selected, process, transform):
             scores.extend(score_pair(model, info, expert_data.plans(selected), output["actions"]))
         return output
 
-    solver.solve = observe_first_plan
     swm = baseline.swm
-    world = swm.World(**cfg.world, image_shape=(cfg.eval.img_size, cfg.eval.img_size))
+    world_options = dict(cfg.world, num_envs=len(selected))
+    world = swm.World(**world_options, image_shape=(cfg.eval.img_size, cfg.eval.img_size))
+    solver.solve = observe_first_plan
     try:
         world.set_policy(swm.policy.WorldModelPolicy(
             solver=solver, config=swm.PlanConfig(**cfg.plan_config),
@@ -177,7 +178,29 @@ def evaluate(cfg, dataset, model, expert_data, selected, process, transform):
                                 expert_cost=expert_cost, cem_cost=cem_cost, scoring_failure=cem_cost < expert_cost))
         return records
     finally:
+        solver.solve = original_solve
         world.close()
+
+
+def evaluate_batches(cfg, dataset, model, expert_data, selected, process, transform, model_history):
+    # Reuse the seeded solver to carry its random stream across world batches.
+    solver = hydra.utils.instantiate(cfg.solver, model=model)
+    records, batches = [], []
+    total_batches = math.ceil(len(selected) / EVAL_BATCH_SIZE)
+    for offset in range(0, len(selected), EVAL_BATCH_SIZE):
+        rows = selected[offset:offset + EVAL_BATCH_SIZE]
+        number = len(batches) + 1
+        started = perf_counter()
+        print(f"Batch {number}/{total_batches}: closed loop ({len(rows)} trajectories)", flush=True)
+        batch = evaluate(cfg, dataset, model, expert_data, rows, process, transform, solver)
+        print(f"Batch {number}/{total_batches}: open loop", flush=True)
+        for row, record in zip(rows, batch, strict=True):
+            record.update(expert_data.measure(int(row), model, transform, cfg.solver.device, model_history))
+        records.extend(batch)
+        batches.append(dict(size=len(batch), successes=sum(row["success"] for row in batch),
+                            seconds=perf_counter()-started))
+        print(f"Batch {number}/{total_batches} complete: {len(records)}/{len(selected)} trajectories", flush=True)
+    return records, batches
 
 
 def values(records, key, success):
@@ -277,10 +300,9 @@ def main():
     transform = baseline.img_transform(cfg)
     model_history = model_config["predictor"]["num_frames"]
     started = perf_counter()
-    records = evaluate(cfg, dataset, model, expert_data, selected, process, transform)
-    for row, record in zip(selected, records, strict=True):
-        record.update(expert_data.measure(int(row), model, transform, args.device, model_history))
+    records, batches = evaluate_batches(cfg, dataset, model, expert_data, selected, process, transform, model_history)
     summary = summarize(records, cfg, model_history, perf_counter()-started)
+    summary.update(eval_batch_size=EVAL_BATCH_SIZE, batches=batches)
     with (args.out_dir / FILES[0]).open("x", encoding="utf-8", newline="") as stream:
         fields = [k for k in records[0] if k not in CURVES + WINDOWS] + CURVES + WINDOWS
         writer = csv.DictWriter(stream, fieldnames=fields)
