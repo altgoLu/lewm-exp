@@ -1,6 +1,8 @@
+import json
 import os
 
-os.environ["MUJOCO_GL"] = "egl"
+if os.name != "nt":
+    os.environ.setdefault("MUJOCO_GL", "egl")
 
 import time
 from pathlib import Path
@@ -39,6 +41,11 @@ def get_episodes_length(dataset, episodes):
 
 def get_dataset(cfg, dataset_name):
     dataset_path = Path(cfg.cache_dir or swm.data.utils.get_cache_dir())
+    if cfg.get("dataset_file"):
+        return swm.data.HDF5Dataset(
+            path=Path(cfg.dataset_file),
+            keys_to_cache=cfg.dataset.keys_to_cache,
+        )
     dataset = swm.data.HDF5Dataset(
         dataset_name,
         keys_to_cache=cfg.dataset.keys_to_cache,
@@ -85,8 +92,17 @@ def run(cfg: DictConfig):
     policy = cfg.get("policy", "random")
 
     if policy != "random":
-        model = swm.wm.utils.load_pretrained(cfg.policy)
-        model = model.to("cuda")
+        if cfg.get("checkpoint_dir"):
+            from infer import load_model
+
+            checkpoint = Path(cfg.checkpoint_dir)
+            checkpoint_config = json.loads(
+                (checkpoint / "config.json").read_text(encoding="utf-8")
+            )
+            model = load_model(checkpoint_config, checkpoint / "weights.pt")
+        else:
+            model = swm.wm.utils.load_pretrained(cfg.policy)
+        model = model.to(cfg.solver.device)
         model = model.eval()
         model.requires_grad_(False)
         model.interpolate_pos_encoding = True
@@ -148,7 +164,7 @@ def run(cfg: DictConfig):
         eval_budget=cfg.eval.eval_budget,
         episodes_idx=eval_episodes.tolist(),
         callables=OmegaConf.to_container(cfg.eval.get("callables"), resolve=True),
-        video=results_path,
+        video=results_path if cfg.get("save_video", True) else None,
     )
     end_time = time.time()
     

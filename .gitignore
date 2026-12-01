@@ -1,0 +1,8 @@
+.venv/
+data/
+output/
+__pycache__/
+*.h5
+*.pt
+*.ckpt
+*.mp4
