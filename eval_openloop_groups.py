@@ -132,7 +132,13 @@ def score_pair(model, info, expert, selected):
         if value.is_floating_point():
             value = value.to(dtype=parameter.dtype)
         inputs[key] = value.unsqueeze(1).expand(-1, 2, *value.shape[1:])
-    return model.get_cost(inputs, candidates).cpu().tolist()
+    # JEPA's goal embedding broadcasts correctly for one environment at
+    # a time, as in the official CEM solver with batch_size=1.
+    costs = []
+    for index, pair in enumerate(candidates.split(1)):
+        episode_inputs = {key: value[index:index + 1] for key, value in inputs.items()}
+        costs.append(model.get_cost(episode_inputs, pair))
+    return torch.cat(costs, dim=0).cpu().tolist()
 
 
 def evaluate(cfg, dataset, model, expert_data, selected, process, transform):
