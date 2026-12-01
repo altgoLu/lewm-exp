@@ -124,11 +124,14 @@ class ExpertTrajectory:
 
 @torch.inference_mode()
 def score_pair(model, info, expert, selected):
-    candidates = torch.stack((expert.to(selected), selected), dim=1)
-    inputs = {
-        key: info[key].unsqueeze(1).expand(-1, 2, *info[key].shape[1:])
-        for key in ("pixels", "goal", "action")
-    }
+    parameter = next(model.parameters())
+    candidates = torch.stack((expert.to(parameter), selected.to(parameter)), dim=1)
+    inputs = {}
+    for key in ("pixels", "goal", "action"):
+        value = info[key].to(device=parameter.device)
+        if value.is_floating_point():
+            value = value.to(dtype=parameter.dtype)
+        inputs[key] = value.unsqueeze(1).expand(-1, 2, *value.shape[1:])
     return model.get_cost(inputs, candidates).cpu().tolist()
 
 
