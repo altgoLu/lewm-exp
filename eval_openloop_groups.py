@@ -23,7 +23,7 @@ matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 
 ROOT = Path(__file__).resolve().parent
-EVAL_BATCH_SIZE = 50
+MAX_EVAL_BATCH_SIZE = 50
 CURVES = [f"{metric}_{step}" for metric in ("l2", "cosine") for step in range(1, 6)]
 WINDOWS = [f"{metric}_win_{stat}" for metric in ("l2", "cosine") for stat in ("mean", "max")]
 FILES = ("per_episode.csv", "summary.json", "openloop_group_curves.png", "openloop_group_boxplots.png")
@@ -182,13 +182,13 @@ def evaluate(cfg, dataset, model, expert_data, selected, process, transform, sol
         world.close()
 
 
-def evaluate_batches(cfg, dataset, model, expert_data, selected, process, transform, model_history):
+def evaluate_batches(cfg, dataset, model, expert_data, selected, process, transform, model_history, batch_size):
     # Reuse the seeded solver to carry its random stream across world batches.
     solver = hydra.utils.instantiate(cfg.solver, model=model)
     records, batches = [], []
-    total_batches = math.ceil(len(selected) / EVAL_BATCH_SIZE)
-    for offset in range(0, len(selected), EVAL_BATCH_SIZE):
-        rows = selected[offset:offset + EVAL_BATCH_SIZE]
+    total_batches = math.ceil(len(selected) / batch_size)
+    for offset in range(0, len(selected), batch_size):
+        rows = selected[offset:offset + batch_size]
         number = len(batches) + 1
         started = perf_counter()
         print(f"Batch {number}/{total_batches}: closed loop ({len(rows)} trajectories)", flush=True)
@@ -268,12 +268,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cuda", choices=("cpu", "cuda"))
     parser.add_argument("--num_eval", default=50, type=int)
+    parser.add_argument("--batch_size", default=MAX_EVAL_BATCH_SIZE, type=int,
+                        help="Number of environments per evaluation batch (1–50, default: 50).")
     parser.add_argument("--cem_samples", default=300, type=int)
     parser.add_argument("--seed", default=42, type=int)
     parser.add_argument("--out_dir", required=True, type=Path)
     args = parser.parse_args()
     if args.num_eval < 1 or args.cem_samples < 10:
         parser.error("--num_eval must be positive and --cem_samples must be at least 10")
+    if not 1 <= args.batch_size <= MAX_EVAL_BATCH_SIZE:
+        parser.error(f"--batch_size must be between 1 and {MAX_EVAL_BATCH_SIZE}")
     if not args.out_dir.is_dir() or any((args.out_dir / name).exists() for name in FILES):
         parser.error("--out_dir must already exist and contain none of this script's output files")
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -300,9 +304,11 @@ def main():
     transform = baseline.img_transform(cfg)
     model_history = model_config["predictor"]["num_frames"]
     started = perf_counter()
-    records, batches = evaluate_batches(cfg, dataset, model, expert_data, selected, process, transform, model_history)
+    records, batches = evaluate_batches(
+        cfg, dataset, model, expert_data, selected, process, transform, model_history, args.batch_size,
+    )
     summary = summarize(records, cfg, model_history, perf_counter()-started)
-    summary.update(eval_batch_size=EVAL_BATCH_SIZE, batches=batches)
+    summary.update(eval_batch_size=args.batch_size, batches=batches)
     with (args.out_dir / FILES[0]).open("x", encoding="utf-8", newline="") as stream:
         fields = [k for k in records[0] if k not in CURVES + WINDOWS] + CURVES + WINDOWS
         writer = csv.DictWriter(stream, fieldnames=fields)
